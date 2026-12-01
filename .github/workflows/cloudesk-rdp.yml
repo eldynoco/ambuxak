@@ -1,4 +1,4 @@
-name: Cloudesk Coding Ubuntu SSH
+name: Cloudesk Coding Windows RDP
 
 on:
   workflow_dispatch:
@@ -8,145 +8,319 @@ permissions:
   deployments: write
 
 jobs:
-  ubuntu-ssh:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 360
-    env:
-      RDP_USER: abuymbg
+  windows-rdp:
+    runs-on: windows-2022
+    timeout-minutes: 540
     steps:
-      - name: Enable Ubuntu OpenSSH & Configure User
-        id: ssh_setup
-        shell: bash
+      - name: Checkout Cloudesk Wallpaper Asset
+        uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          sparse-checkout: .github
+
+      - name: Enable Windows Remote Desktop & Configure User
+        id: rdp_setup
+        shell: pwsh
         env:
           RDP_PASSWORD: ${{ secrets.CLOUDESK_AUTO_PW || secrets.RDP_PASSWORD }}
         run: |
-          PASS_VAL="$RDP_PASSWORD"
-          if [ -z "$PASS_VAL" ]; then
-            PASS_VAL=$(python3 -c 'import secrets; u="ABCDEFGHJKLMNPQRSTUVWXYZ"; l="abcdefghijkmnopqrstuvwxyz"; d="23456789"; s="@#%^&*-_=+"; allc=u+l+d+s; p=[secrets.choice(u),secrets.choice(l),secrets.choice(d),secrets.choice(s)]+[secrets.choice(allc) for _ in range(12)]; secrets.SystemRandom().shuffle(p); print("".join(p))')
-            echo "auto_pw=$PASS_VAL" >> "$GITHUB_OUTPUT"
-          fi
-          if ! id -u "abuymbg" >/dev/null 2>&1; then
-            sudo useradd -m -s /bin/bash "abuymbg"
-          fi
-          echo "abuymbg:$PASS_VAL" | sudo chpasswd
-          sudo usermod -aG sudo "abuymbg"
-          sudo mkdir -p /etc/ssh/sshd_config.d
-          echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-cloudesk-ssh.conf >/dev/null
-          sudo sed -i 's/^PasswordAuthentication no/PasswordAuthentication yes/' /etc/ssh/sshd_config || true
-          sudo systemctl restart ssh || sudo service ssh restart
+          $rdpPass = $env:RDP_PASSWORD
+          if (-not $rdpPass) {
+            $u = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; $l = 'abcdefghijkmnopqrstuvwxyz'; $d = '23456789'; $s = '@#%^&*-_=+?'
+            $all = $u + $l + $d + $s
+            $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+            $b = New-Object byte[] 16
+            $rng.GetBytes($b)
+            $picked = @($u[$b[0] % $u.Length], $l[$b[1] % $l.Length], $d[$b[2] % $d.Length], $s[$b[3] % $s.Length])
+            for ($i = 4; $i -lt 16; $i++) { $picked += $all[$b[$i] % $all.Length] }
+            $rdpPass = -join ($picked | Get-Random -Count 16)
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "auto_pw=$rdpPass"
+          }
+          $securePass = ConvertTo-SecureString $rdpPass -AsPlainText -Force
+          if (Get-LocalUser -Name "abuymbg" -ErrorAction SilentlyContinue) {
+            Set-LocalUser -Name "abuymbg" -Password $securePass
+            Enable-LocalUser -Name "abuymbg"
+          } else {
+            New-LocalUser -Name "abuymbg" -Password $securePass -FullName "Cloudesk RDP" -PasswordNeverExpires
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member "abuymbg" -ErrorAction SilentlyContinue
+          net accounts /maxpwage:UNLIMITED
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fSingleSessionPerUser" -Type DWord -Value 1
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "UserAuthentication" -Value 1
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "MaxDisconnectionTime" -Type DWord -Value 0
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "MaxIdleTime" -Type DWord -Value 0
+          Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -Name "fResetBroken" -Type DWord -Value 0
+          Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
+          powercfg /change standby-timeout-ac 0
+          powercfg /change hibernate-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          New-Item -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Force | Out-Null
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "MaxDisconnectionTime" -Type DWord -Value 0
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "MaxIdleTime" -Type DWord -Value 0
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "ResetBroken" -Type DWord -Value 0
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "fResetBroken" -Type DWord -Value 0
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "fSingleSessionPerUser" -Type DWord -Value 1
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "KeepAliveEnable" -Type DWord -Value 1
+          Set-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "KeepAliveInterval" -Type DWord -Value 1
+          Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services" -Name "fNoWallpaper" -ErrorAction SilentlyContinue
+
+      - name: Apply Custom Desktop Wallpaper (Alpine Slate)
+        shell: pwsh
+        continue-on-error: true
+        env:
+          WALLPAPER_URL: ${{ secrets.WALLPAPER_URL }}
+        run: |
+          $wpDir = "C:\ProgramData\Cloudesk"
+          $wpWinDir = "C:\Windows\Web\Wallpaper\Cloudesk"
+          New-Item -ItemType Directory -Force -Path $wpDir, $wpWinDir | Out-Null
+          Remove-Item "$wpDir\wallpaper.*" -Force -ErrorAction SilentlyContinue
+
+          $srcWp = $null
+          if ($env:GITHUB_WORKSPACE) {
+            foreach ($rel in @(".github\cloudesk-wallpaper.jpg", ".github\cloudesk-wallpaper.png")) {
+              $cand = Join-Path $env:GITHUB_WORKSPACE $rel
+              if (Test-Path $cand) { $srcWp = $cand; break }
+            }
+          }
+
+          $wpDest = $null
+          if ($srcWp) {
+            $ext = [System.IO.Path]::GetExtension($srcWp).ToLowerInvariant()
+            if (-not $ext) { $ext = ".jpg" }
+            $wpDest = "$wpDir\wallpaper$ext"
+            $wpWinDest = "$wpWinDir\cloudesk-wallpaper$ext"
+            Copy-Item -Path $srcWp -Destination $wpDest -Force
+            Copy-Item -Path $srcWp -Destination $wpWinDest -Force
+          } elseif ($env:WALLPAPER_URL) {
+            $wpDest = "$wpDir\wallpaper.jpg"
+            $wpWinDest = "$wpWinDir\cloudesk-wallpaper.jpg"
+            Invoke-WebRequest -Uri $env:WALLPAPER_URL -OutFile $wpDest -UseBasicParsing
+            Copy-Item -Path $wpDest -Destination $wpWinDest -Force
+          }
+
+          if ($wpDest -and (Test-Path $wpDest)) {
+            icacls $wpDir /grant "*S-1-1-0:(OI)(CI)RX" /Q | Out-Null
+            icacls $wpWinDir /grant "*S-1-1-0:(OI)(CI)RX" /Q | Out-Null
+
+            # 1. Replace Default User hive so new RDP logon (abuymbg) inherits wallpaper immediately
+            if (Test-Path "C:\Users\Default\NTUSER.DAT") {
+              cmd /c 'reg load HKU\CloudeskDefault "C:\Users\Default\NTUSER.DAT"' | Out-Null
+              cmd /c ('reg add "HKU\CloudeskDefault\Control Panel\Desktop" /v Wallpaper /t REG_SZ /d "' + $wpDest + '" /f') | Out-Null
+              cmd /c 'reg add "HKU\CloudeskDefault\Control Panel\Desktop" /v WallpaperStyle /t REG_SZ /d "10" /f' | Out-Null
+              cmd /c 'reg add "HKU\CloudeskDefault\Control Panel\Desktop" /v TileWallpaper /t REG_SZ /d "0" /f' | Out-Null
+              cmd /c 'reg add "HKU\CloudeskDefault\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v AppsUseLightTheme /t REG_DWORD /d 0 /f' | Out-Null
+              cmd /c 'reg add "HKU\CloudeskDefault\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize" /v SystemUsesLightTheme /t REG_DWORD /d 0 /f' | Out-Null
+              cmd /c 'reg unload HKU\CloudeskDefault' | Out-Null
+            }
+
+            # 2. Windows PersonalizationCSP system-wide desktop image
+            New-Item -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP" -Force | Out-Null
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP" -Name "DesktopImagePath" -Value $wpDest -Force
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP" -Name "DesktopImageUrl" -Value $wpDest -Force
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\PersonalizationCSP" -Name "DesktopImageStatus" -Type DWord -Value 1 -Force
+
+            # 3. Logon & Active Setup script so Explorer clears cache & forces SPI_SETDESKWALLPAPER on first RDP connect
+            $psScript = "$wpDir\set-wallpaper.ps1"
+            $scriptLines = @(
+              ('$wp = "' + $wpDest + '"')
+              'if (Test-Path $wp) {'
+              '  Remove-Item "$env:APPDATA\Microsoft\Windows\Themes\TranscodedWallpaper" -Force -ErrorAction SilentlyContinue'
+              '  Remove-Item "$env:APPDATA\Microsoft\Windows\Themes\CachedFiles\*" -Force -ErrorAction SilentlyContinue'
+              '  Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "Wallpaper" -Value $wp -Force'
+              '  Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "WallpaperStyle" -Value "10" -Force'
+              '  Set-ItemProperty -Path "HKCU:\Control Panel\Desktop" -Name "TileWallpaper" -Value "0" -Force'
+              '  Add-Type -TypeDefinition ''using System; using System.Runtime.InteropServices; public class CloudeskWp { [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni); }'' -ErrorAction SilentlyContinue'
+              '  [CloudeskWp]::SystemParametersInfo(20, 0, $wp, 3) | Out-Null'
+              '  Start-Process -FilePath "rundll32.exe" -ArgumentList "user32.dll,UpdatePerUserSystemParameters 1, True" -NoNewWindow -ErrorAction SilentlyContinue'
+              '}'
+            )
+            Set-Content -Path $psScript -Value ($scriptLines -join "`r`n") -Encoding UTF8
+
+            $cmdLine = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$psScript`""
+            Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run" -Name "CloudeskWallpaper" -Value $cmdLine -Force
+
+            $activeSetupPath = "HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{8A69D345-C10D-4E5B-9E2A-432100000001}"
+            New-Item -Path $activeSetupPath -Force | Out-Null
+            Set-ItemProperty -Path $activeSetupPath -Name "(Default)" -Value "Cloudesk Desktop Wallpaper" -Force
+            Set-ItemProperty -Path $activeSetupPath -Name "Version" -Value "1,0,0,0" -Force
+            Set-ItemProperty -Path $activeSetupPath -Name "StubPath" -Value $cmdLine -Force
+
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $psScript
+            Write-Host "Custom Cloudesk wallpaper installed at $wpDest"
+          } else {
+            Write-Host "Wallpaper asset not found in .github/; skipping."
+          }
 
       - name: Download & Install VS Code
-        shell: bash
+        shell: pwsh
         continue-on-error: true
         run: |
-          echo "Preparing VS Code CLI compatibility on Ubuntu..."
-          sudo apt-get update -qq && sudo apt-get install -y -qq curl wget gpg
+          $ErrorActionPreference = 'Continue'
+          Write-Host "Downloading and installing VS Code (vscode)..."
+          choco install vscode -y --no-progress --ignore-checksums
       - name: Download & Install Git
-        shell: bash
+        shell: pwsh
         continue-on-error: true
         run: |
-          echo "Downloading and installing Git (git)..."
-          sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git
+          $ErrorActionPreference = 'Continue'
+          Write-Host "Downloading and installing Git (git)..."
+          choco install git -y --no-progress --ignore-checksums
       - name: Download & Install Node.js LTS
-        shell: bash
+        shell: pwsh
         continue-on-error: true
         run: |
-          echo "Downloading and installing Node.js LTS (nodejs)..."
-          sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs
+          $ErrorActionPreference = 'Continue'
+          Write-Host "Downloading and installing Node.js LTS (nodejs-lts)..."
+          choco install nodejs-lts -y --no-progress --ignore-checksums
       - name: Download & Install Python 3.12
-        shell: bash
+        shell: pwsh
         continue-on-error: true
         run: |
-          echo "Downloading and installing Python 3.12 (python3)..."
-          sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3
+          $ErrorActionPreference = 'Continue'
+          Write-Host "Downloading and installing Python 3.12 (python312)..."
+          choco install python312 -y --no-progress --ignore-checksums
       - name: Download & Install Windows Terminal
-        shell: bash
+        shell: pwsh
         continue-on-error: true
         run: |
-          echo "Downloading and installing Windows Terminal (tmux)..."
-          sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux
+          $ErrorActionPreference = 'Continue'
+          Write-Host "Downloading and installing Windows Terminal (microsoft-windows-terminal)..."
+          choco install microsoft-windows-terminal -y --no-progress --ignore-checksums
       - name: Prepare Coding Workspace
-        shell: bash
+        shell: pwsh
         continue-on-error: true
         run: |
-          mkdir -p /home/$RDP_USER/workspace || true
+          New-Item -ItemType Directory -Force -Path "C:\workspace" | Out-Null
 
-      - name: Start Pinggy Tunnel & Keep SSH Session Alive (Auto-Reconnect)
-        shell: bash
+      - name: Start Ngrok Tunnel & Keep RDP Session Alive (Auto-Reconnect)
+        shell: pwsh
         env:
-          AUTO_RDP_PASSWORD: ${{ steps.ssh_setup.outputs.auto_pw }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN || secrets.NGROK_AUTH_TOKEN }}
+          AUTO_RDP_PASSWORD: ${{ steps.rdp_setup.outputs.auto_pw }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          ssh-keygen -t ed25519 -N "" -f /tmp/pinggy_key -q
-          while true; do
-            rm -f /tmp/pinggy_out.log /tmp/pinggy_err.log
-            ssh -i /tmp/pinggy_key -p 443 -N -T \
-              -o StrictHostKeyChecking=no \
-              -o UserKnownHostsFile=/dev/null \
-              -o BatchMode=yes \
-              -o ExitOnForwardFailure=yes \
-              -o ServerAliveInterval=30 \
-              -o ServerAliveCountMax=3 \
-              -o TCPKeepAlive=yes \
-              -R 0:127.0.0.1:22 \
-              -L 4300:127.0.0.1:4300 \
-              tcp@free.pinggy.io > /tmp/pinggy_out.log 2> /tmp/pinggy_err.log &
-            PINGGY_PID=$!
+          if (-not $env:NGROK_AUTHTOKEN) {
+            Write-Error "Missing NGROK_AUTHTOKEN (or NGROK_AUTH_TOKEN) repository secret."
+            exit 1
+          }
+          if (-not (Get-Command ngrok -ErrorAction SilentlyContinue)) {
+            choco install ngrok -y --no-progress
+            $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
+          }
+          if (-not (Get-Command ngrok -ErrorAction SilentlyContinue)) {
+            Invoke-WebRequest -Uri "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip" -OutFile ngrok.zip
+            Expand-Archive -Path ngrok.zip -DestinationPath C:\ngrok -Force
+            $ngrokBin = "C:\ngrok\ngrok.exe"
+          } else {
+            $ngrokBin = (Get-Command ngrok).Source
+          }
+          & $ngrokBin config add-authtoken $env:NGROK_AUTHTOKEN
+          function Write-CloudeskSummary($ep) {
+            if ($env:GITHUB_STEP_SUMMARY) {
+              $pwShow = "$(if ($env:AUTO_RDP_PASSWORD) { $env:AUTO_RDP_PASSWORD } else { "(managed in Cloudesk Terminal / RDP_PASSWORD)" })"
+              $md = @(
+                "## Cloudesk Windows RDP Ready"
+                ""
+                "| Field | Value |"
+                "| :--- | :--- |"
+                "| **Runner** | `windows-2022` |"
+                "| **Host / Port** | `$ep` |"
+                "| **Username** | `abuymbg` |"
+                "| **Password** | `$pwShow` |"
+                "| **Wallpaper** | Alpine Slate (alpine-slate) |"
+                "| **Timeout** | 540 menit (Unattended · Aman Close GitHub) |"
+              ) -join "`n"
+              Set-Content -Path $env:GITHUB_STEP_SUMMARY -Value $md -Encoding UTF8
+            }
+          }
+          $script:CloudeskDeployId = $null
+          function Publish-CloudeskBeacon($ep) {
+            if (-not $env:GITHUB_TOKEN -or -not $env:GITHUB_REPOSITORY) { return }
+            try {
+              $hdr = @{
+                Authorization = "Bearer $env:GITHUB_TOKEN"
+                Accept = "application/vnd.github+json"
+                "X-GitHub-Api-Version" = "2022-11-28"
+              }
+              $baseApi = "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)"
+              if (-not $script:CloudeskDeployId) {
+                $depBody = @{
+                  ref = $env:GITHUB_REF_NAME
+                  environment = "cloudesk-live"
+                  auto_merge = $false
+                  required_contexts = @()
+                  transient_environment = $true
+                  description = "Cloudesk Windows RDP live session"
+                } | ConvertTo-Json -Compress
+                $dep = Invoke-RestMethod -Uri "$baseApi/deployments" -Method Post -Headers $hdr -ContentType "application/json" -Body $depBody -ErrorAction Stop
+                $script:CloudeskDeployId = $dep.id
+              }
+              if ($script:CloudeskDeployId) {
+                $desc = "run=$($env:GITHUB_RUN_ID)|host=$ep|user=abuymbg|wp=alpine-slate"
+                if ($desc.Length -gt 138) { $desc = $desc.Substring(0, 138) }
+                $stBody = @{
+                  state = "in_progress"
+                  description = $desc
+                  auto_inactive = $true
+                } | ConvertTo-Json -Compress
+                Invoke-RestMethod -Uri "$baseApi/deployments/$($script:CloudeskDeployId)/statuses" -Method Post -Headers $hdr -ContentType "application/json" -Body $stBody -ErrorAction Stop | Out-Null
+              }
+            } catch {
+              # Non-fatal if repo restricts deployment statuses
+            }
+          }
 
-            ENDPOINT=""
-            for i in $(seq 1 20); do
-              sleep 2
-              if ! kill -0 "$PINGGY_PID" 2>/dev/null; then break; fi
-              ENDPOINT=$(curl -fsS http://127.0.0.1:4300/urls 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["urls"][0].replace("tcp://","") if d.get("urls") else "")' || true)
-              if [ -n "$ENDPOINT" ]; then break; fi
-            done
+          while ($true) {
+            $ngrokJob = Start-Job -ScriptBlock {
+              param($bin, $reg)
+              & $bin tcp 3389 --region=$reg --log=stdout
+            } -ArgumentList $ngrokBin, "ap"
 
-            if [ -z "$ENDPOINT" ]; then
-              kill "$PINGGY_PID" 2>/dev/null || true
-              echo "Pinggy retrying in 5s..."
-              sleep 5
+            $publicUrl = $null
+            for ($i = 0; $i -lt 20; $i++) {
+              Start-Sleep -Seconds 2
+              try {
+                $tunnels = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -ErrorAction Stop
+                if ($tunnels.tunnels.Count -gt 0 -and $tunnels.tunnels[0].public_url) {
+                  $publicUrl = $tunnels.tunnels[0].public_url
+                  break
+                }
+              } catch {
+                # Tunnel API still booting
+              }
+            }
+
+            if (-not $publicUrl) {
+              Receive-Job -Job $ngrokJob
+              Stop-Job -Job $ngrokJob -ErrorAction SilentlyContinue
+              Remove-Job -Job $ngrokJob -Force -ErrorAction SilentlyContinue
+              Write-Warning "Ngrok failed to open TCP tunnel. Retrying in 5s..."
+              Start-Sleep -Seconds 5
               continue
-            fi
+            }
 
-            echo "=========================================="
-            echo "CLOUDESK SSH ENDPOINT: $ENDPOINT"
-            echo "ANDROID / WINDOWS HOST: $ENDPOINT"
-            echo "USERNAME: abuymbg"
-          if [ -n "$AUTO_RDP_PASSWORD" ]; then
-            echo "PASSWORD (AUTO): $AUTO_RDP_PASSWORD"
-          else
-            echo "PASSWORD: (managed via Cloudesk Auto Secret / RDP_PASSWORD)"
-          fi
-            echo "=========================================="
-            echo "Ubuntu SSH session is active (auto-reconnect enabled). Aman close GitHub."
-          if [ -n "$GITHUB_STEP_SUMMARY" ]; then
-            {
-              echo "## Cloudesk Ubuntu SSH Ready"
-              echo ""
-              echo "| Field | Value |"
-              echo "| :--- | :--- |"
-              echo "| **Runner** | \`ubuntu-22.04\` |"
-              echo "| **Host / Port** | \`$ENDPOINT\` |"
-              echo "| **Username** | \`abuymbg\` |"
-              echo "| **Password** | \`${AUTO_RDP_PASSWORD:-"(managed in Cloudesk Terminal)"}\` |"
-              echo "| **Timeout** | 360 menit (Aman Close GitHub) |"
-            } > "$GITHUB_STEP_SUMMARY"
-          fi
-          if [ -n "$GITHUB_TOKEN" ] && [ -n "$GITHUB_REPOSITORY" ]; then
-            if [ -z "$CLOUDESK_DEPLOY_ID" ]; then
-              CLOUDESK_DEPLOY_ID=$(curl -fsS -X POST "https://api.github.com/repos/$GITHUB_REPOSITORY/deployments" \
-                -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
-                -d "{\"ref\":\"$GITHUB_REF_NAME\",\"environment\":\"cloudesk-live\",\"auto_merge\":false,\"required_contexts\":[],\"transient_environment\":true}" \
-                2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("id",""))' || true)
-            fi
-            if [ -n "$CLOUDESK_DEPLOY_ID" ]; then
-              DESC="run=$GITHUB_RUN_ID|host=$ENDPOINT|user=abuymbg|wp=alpine-slate"
-              curl -fsS -X POST "https://api.github.com/repos/$GITHUB_REPOSITORY/deployments/$CLOUDESK_DEPLOY_ID/statuses" \
-                -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
-                -d "{\"state\":\"in_progress\",\"description\":\"${DESC:0:138}\",\"auto_inactive\":true}" >/dev/null 2>&1 || true
-            fi
-          fi
-            wait "$PINGGY_PID" || true
-            echo "Pinggy disconnected; auto-reconnecting in 3s..."
-            sleep 3
-          done
+            $endpointLine = ($publicUrl -replace '^tcp://','').Trim()
+            Write-Host "=========================================="
+            Write-Host "CLOUDESK RDP ENDPOINT: $endpointLine"
+            Write-Host "ANDROID / WINDOWS HOST: $endpointLine"
+            Write-Host "USERNAME: abuymbg"
+          if ($env:AUTO_RDP_PASSWORD) {
+            Write-Host "PASSWORD (AUTO): $env:AUTO_RDP_PASSWORD"
+          } else {
+            Write-Host "PASSWORD: (managed via Cloudesk Auto Secret / RDP_PASSWORD)"
+          }
+            Write-Host "=========================================="
+            Write-Host "RDP session is active (unattended keep-alive enabled). Aman close GitHub & reconnect lagi."
+            Write-CloudeskSummary $endpointLine
+            Publish-CloudeskBeacon $endpointLine
+
+            while ($ngrokJob.State -eq 'Running') {
+              Start-Sleep -Seconds 25
+            }
+            Receive-Job -Job $ngrokJob -ErrorAction SilentlyContinue
+            Remove-Job -Job $ngrokJob -Force -ErrorAction SilentlyContinue
+            Write-Host "Ngrok tunnel interrupted — auto-reconnecting in 5s..."
+            Start-Sleep -Seconds 5
+          }
