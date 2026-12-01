@@ -1,0 +1,152 @@
+name: Cloudesk Coding Ubuntu SSH
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  deployments: write
+
+jobs:
+  ubuntu-ssh:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    env:
+      RDP_USER: abuymbg
+    steps:
+      - name: Enable Ubuntu OpenSSH & Configure User
+        id: ssh_setup
+        shell: bash
+        env:
+          RDP_PASSWORD: ${{ secrets.CLOUDESK_AUTO_PW || secrets.RDP_PASSWORD }}
+        run: |
+          PASS_VAL="$RDP_PASSWORD"
+          if [ -z "$PASS_VAL" ]; then
+            PASS_VAL=$(python3 -c 'import secrets; u="ABCDEFGHJKLMNPQRSTUVWXYZ"; l="abcdefghijkmnopqrstuvwxyz"; d="23456789"; s="@#%^&*-_=+"; allc=u+l+d+s; p=[secrets.choice(u),secrets.choice(l),secrets.choice(d),secrets.choice(s)]+[secrets.choice(allc) for _ in range(12)]; secrets.SystemRandom().shuffle(p); print("".join(p))')
+            echo "auto_pw=$PASS_VAL" >> "$GITHUB_OUTPUT"
+          fi
+          if ! id -u "abuymbg" >/dev/null 2>&1; then
+            sudo useradd -m -s /bin/bash "abuymbg"
+          fi
+          echo "abuymbg:$PASS_VAL" | sudo chpasswd
+          sudo usermod -aG sudo "abuymbg"
+          sudo mkdir -p /etc/ssh/sshd_config.d
+          echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-cloudesk-ssh.conf >/dev/null
+          sudo sed -i 's/^PasswordAuthentication no/PasswordAuthentication yes/' /etc/ssh/sshd_config || true
+          sudo systemctl restart ssh || sudo service ssh restart
+
+      - name: Download & Install VS Code
+        shell: bash
+        continue-on-error: true
+        run: |
+          echo "Preparing VS Code CLI compatibility on Ubuntu..."
+          sudo apt-get update -qq && sudo apt-get install -y -qq curl wget gpg
+      - name: Download & Install Git
+        shell: bash
+        continue-on-error: true
+        run: |
+          echo "Downloading and installing Git (git)..."
+          sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git
+      - name: Download & Install Node.js LTS
+        shell: bash
+        continue-on-error: true
+        run: |
+          echo "Downloading and installing Node.js LTS (nodejs)..."
+          sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs
+      - name: Download & Install Python 3.12
+        shell: bash
+        continue-on-error: true
+        run: |
+          echo "Downloading and installing Python 3.12 (python3)..."
+          sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3
+      - name: Download & Install Windows Terminal
+        shell: bash
+        continue-on-error: true
+        run: |
+          echo "Downloading and installing Windows Terminal (tmux)..."
+          sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tmux
+      - name: Prepare Coding Workspace
+        shell: bash
+        continue-on-error: true
+        run: |
+          mkdir -p /home/$RDP_USER/workspace || true
+
+      - name: Start Pinggy Tunnel & Keep SSH Session Alive (Auto-Reconnect)
+        shell: bash
+        env:
+          AUTO_RDP_PASSWORD: ${{ steps.ssh_setup.outputs.auto_pw }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ssh-keygen -t ed25519 -N "" -f /tmp/pinggy_key -q
+          while true; do
+            rm -f /tmp/pinggy_out.log /tmp/pinggy_err.log
+            ssh -i /tmp/pinggy_key -p 443 -N -T \
+              -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null \
+              -o BatchMode=yes \
+              -o ExitOnForwardFailure=yes \
+              -o ServerAliveInterval=30 \
+              -o ServerAliveCountMax=3 \
+              -o TCPKeepAlive=yes \
+              -R 0:127.0.0.1:22 \
+              -L 4300:127.0.0.1:4300 \
+              tcp@free.pinggy.io > /tmp/pinggy_out.log 2> /tmp/pinggy_err.log &
+            PINGGY_PID=$!
+
+            ENDPOINT=""
+            for i in $(seq 1 20); do
+              sleep 2
+              if ! kill -0 "$PINGGY_PID" 2>/dev/null; then break; fi
+              ENDPOINT=$(curl -fsS http://127.0.0.1:4300/urls 2>/dev/null | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d["urls"][0].replace("tcp://","") if d.get("urls") else "")' || true)
+              if [ -n "$ENDPOINT" ]; then break; fi
+            done
+
+            if [ -z "$ENDPOINT" ]; then
+              kill "$PINGGY_PID" 2>/dev/null || true
+              echo "Pinggy retrying in 5s..."
+              sleep 5
+              continue
+            fi
+
+            echo "=========================================="
+            echo "CLOUDESK SSH ENDPOINT: $ENDPOINT"
+            echo "ANDROID / WINDOWS HOST: $ENDPOINT"
+            echo "USERNAME: abuymbg"
+          if [ -n "$AUTO_RDP_PASSWORD" ]; then
+            echo "PASSWORD (AUTO): $AUTO_RDP_PASSWORD"
+          else
+            echo "PASSWORD: (managed via Cloudesk Auto Secret / RDP_PASSWORD)"
+          fi
+            echo "=========================================="
+            echo "Ubuntu SSH session is active (auto-reconnect enabled). Aman close GitHub."
+          if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+            {
+              echo "## Cloudesk Ubuntu SSH Ready"
+              echo ""
+              echo "| Field | Value |"
+              echo "| :--- | :--- |"
+              echo "| **Runner** | \`ubuntu-22.04\` |"
+              echo "| **Host / Port** | \`$ENDPOINT\` |"
+              echo "| **Username** | \`abuymbg\` |"
+              echo "| **Password** | \`${AUTO_RDP_PASSWORD:-"(managed in Cloudesk Terminal)"}\` |"
+              echo "| **Timeout** | 360 menit (Aman Close GitHub) |"
+            } > "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -n "$GITHUB_TOKEN" ] && [ -n "$GITHUB_REPOSITORY" ]; then
+            if [ -z "$CLOUDESK_DEPLOY_ID" ]; then
+              CLOUDESK_DEPLOY_ID=$(curl -fsS -X POST "https://api.github.com/repos/$GITHUB_REPOSITORY/deployments" \
+                -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+                -d "{\"ref\":\"$GITHUB_REF_NAME\",\"environment\":\"cloudesk-live\",\"auto_merge\":false,\"required_contexts\":[],\"transient_environment\":true}" \
+                2>/dev/null | python3 -c 'import sys,json; print(json.load(sys.stdin).get("id",""))' || true)
+            fi
+            if [ -n "$CLOUDESK_DEPLOY_ID" ]; then
+              DESC="run=$GITHUB_RUN_ID|host=$ENDPOINT|user=abuymbg|wp=alpine-slate"
+              curl -fsS -X POST "https://api.github.com/repos/$GITHUB_REPOSITORY/deployments/$CLOUDESK_DEPLOY_ID/statuses" \
+                -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+                -d "{\"state\":\"in_progress\",\"description\":\"${DESC:0:138}\",\"auto_inactive\":true}" >/dev/null 2>&1 || true
+            fi
+          fi
+            wait "$PINGGY_PID" || true
+            echo "Pinggy disconnected; auto-reconnecting in 3s..."
+            sleep 3
+          done
