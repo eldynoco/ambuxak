@@ -1,4 +1,4 @@
-name: Cloudesk Coding Windows RDP
+name: Cloudesk Windows RDP
 
 on:
   workflow_dispatch:
@@ -194,29 +194,18 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "C:\workspace" | Out-Null
 
-      - name: Start Ngrok Tunnel & Keep RDP Session Alive (Auto-Reconnect)
+      - name: Connect Tailscale Mesh Network
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+          version: latest
+
+      - name: Print Tailscale Endpoint & Keep RDP Session Alive
         shell: pwsh
         env:
-          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN || secrets.NGROK_AUTH_TOKEN }}
           AUTO_RDP_PASSWORD: ${{ steps.rdp_setup.outputs.auto_pw }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          if (-not $env:NGROK_AUTHTOKEN) {
-            Write-Error "Missing NGROK_AUTHTOKEN (or NGROK_AUTH_TOKEN) repository secret."
-            exit 1
-          }
-          if (-not (Get-Command ngrok -ErrorAction SilentlyContinue)) {
-            choco install ngrok -y --no-progress
-            $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User")
-          }
-          if (-not (Get-Command ngrok -ErrorAction SilentlyContinue)) {
-            Invoke-WebRequest -Uri "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip" -OutFile ngrok.zip
-            Expand-Archive -Path ngrok.zip -DestinationPath C:\ngrok -Force
-            $ngrokBin = "C:\ngrok\ngrok.exe"
-          } else {
-            $ngrokBin = (Get-Command ngrok).Source
-          }
-          & $ngrokBin config add-authtoken $env:NGROK_AUTHTOKEN
           function Write-CloudeskSummary($ep) {
             if ($env:GITHUB_STEP_SUMMARY) {
               $pwShow = "$(if ($env:AUTO_RDP_PASSWORD) { $env:AUTO_RDP_PASSWORD } else { "(managed in Cloudesk Terminal / RDP_PASSWORD)" })"
@@ -271,56 +260,21 @@ jobs:
               # Non-fatal if repo restricts deployment statuses
             }
           }
-
-          while ($true) {
-            $ngrokJob = Start-Job -ScriptBlock {
-              param($bin, $reg)
-              & $bin tcp 3389 --region=$reg --log=stdout
-            } -ArgumentList $ngrokBin, "ap"
-
-            $publicUrl = $null
-            for ($i = 0; $i -lt 20; $i++) {
-              Start-Sleep -Seconds 2
-              try {
-                $tunnels = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -ErrorAction Stop
-                if ($tunnels.tunnels.Count -gt 0 -and $tunnels.tunnels[0].public_url) {
-                  $publicUrl = $tunnels.tunnels[0].public_url
-                  break
-                }
-              } catch {
-                # Tunnel API still booting
-              }
-            }
-
-            if (-not $publicUrl) {
-              Receive-Job -Job $ngrokJob
-              Stop-Job -Job $ngrokJob -ErrorAction SilentlyContinue
-              Remove-Job -Job $ngrokJob -Force -ErrorAction SilentlyContinue
-              Write-Warning "Ngrok failed to open TCP tunnel. Retrying in 5s..."
-              Start-Sleep -Seconds 5
-              continue
-            }
-
-            $endpointLine = ($publicUrl -replace '^tcp://','').Trim()
-            Write-Host "=========================================="
-            Write-Host "CLOUDESK RDP ENDPOINT: $endpointLine"
-            Write-Host "ANDROID / WINDOWS HOST: $endpointLine"
-            Write-Host "USERNAME: abuymbg"
+          $tsIp = (tailscale ip -4 | Select-Object -First 1).Trim()
+          $endpointLine = "$tsIp:3389"
+          Write-Host "=========================================="
+          Write-Host "CLOUDESK RDP ENDPOINT: $endpointLine"
+          Write-Host "ANDROID / WINDOWS HOST: $endpointLine"
+          Write-Host "USERNAME: abuymbg"
           if ($env:AUTO_RDP_PASSWORD) {
             Write-Host "PASSWORD (AUTO): $env:AUTO_RDP_PASSWORD"
           } else {
             Write-Host "PASSWORD: (managed via Cloudesk Auto Secret / RDP_PASSWORD)"
           }
-            Write-Host "=========================================="
-            Write-Host "RDP session is active (unattended keep-alive enabled). Aman close GitHub & reconnect lagi."
-            Write-CloudeskSummary $endpointLine
-            Publish-CloudeskBeacon $endpointLine
-
-            while ($ngrokJob.State -eq 'Running') {
-              Start-Sleep -Seconds 25
-            }
-            Receive-Job -Job $ngrokJob -ErrorAction SilentlyContinue
-            Remove-Job -Job $ngrokJob -Force -ErrorAction SilentlyContinue
-            Write-Host "Ngrok tunnel interrupted — auto-reconnecting in 5s..."
-            Start-Sleep -Seconds 5
+          Write-Host "=========================================="
+          Write-Host "RDP session is active (unattended keep-alive enabled). Aman close GitHub & reconnect lagi."
+          Write-CloudeskSummary $endpointLine
+          Publish-CloudeskBeacon $endpointLine
+          while ($true) {
+            Start-Sleep -Seconds 30
           }
